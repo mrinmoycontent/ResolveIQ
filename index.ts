@@ -135,7 +135,9 @@ async function getOrder(
   if (!orderNumber) return null;
 
   return db
-    .prepare("SELECT * FROM orders WHERE UPPER(TRIM(order_number)) = ? LIMIT 1")
+    .prepare(
+      "SELECT * FROM orders WHERE UPPER(TRIM(order_number)) = ? LIMIT 1"
+    )
     .bind(orderNumber.trim().toUpperCase())
     .first<Order>();
 }
@@ -432,7 +434,9 @@ async function handleAnalyze(
         ? Boolean(order)
         : null;
 
-  const orderStatus = String(order?.order_status ?? "").trim().toLowerCase();
+  const orderStatus = String(order?.order_status ?? "")
+    .trim()
+    .toLowerCase();
 
   const deliveryOverdue = Boolean(
     order &&
@@ -445,7 +449,9 @@ async function handleAnalyze(
     ? "High"
     : urgencyFor(message, intent);
 
-  const refundStatus = String(order?.refund_status ?? "").trim().toLowerCase();
+  const refundStatus = String(order?.refund_status ?? "")
+    .trim()
+    .toLowerCase();
 
   const pendingReturnNeedsReview =
     ["Return/Replacement", "Refund"].includes(intent) &&
@@ -474,14 +480,21 @@ async function handleAnalyze(
     role: "user",
     content: message,
     ...(body.providerMessageId
-      ? { providerMessageId: body.providerMessageId, webhookReplySent: false }
+      ? {
+          providerMessageId: body.providerMessageId,
+          webhookReplySent: false,
+        }
       : {}),
   };
 
+  // Explicit literal typing fixes the reported TypeScript build failure.
   const updatedHistory: ChatMessage[] = [
     ...history,
     userMessage,
-    { role: "assistant", content: responseText },
+    {
+      role: "assistant" as const,
+      content: responseText,
+    },
   ].slice(-12);
 
   await env.DB.prepare(
@@ -558,7 +571,7 @@ async function handleAnalyze(
   });
 }
 
-/* ---------------- WHATSAPP INTEGRATION ---------------- */
+/* ================= WHATSAPP INTEGRATION ================= */
 
 function getWhatsAppBindings(env: Env): WhatsAppBindings {
   return env as Env & WhatsAppBindings;
@@ -729,6 +742,7 @@ async function handleWhatsAppWebhookGet(
 
   if (!expectedToken) {
     console.error("WHATSAPP_VERIFY_TOKEN is missing.");
+
     return new Response("Webhook verify token is not configured.", {
       status: 500,
     });
@@ -763,7 +777,11 @@ async function handleWhatsAppWebhookPost(
 
   if (!appSecret) {
     console.error("WHATSAPP_APP_SECRET is missing.");
-    return json({ error: "WhatsApp App Secret is not configured." }, 500);
+
+    return json(
+      { error: "WhatsApp App Secret is not configured." },
+      500
+    );
   }
 
   const rawBody = await request.text();
@@ -776,6 +794,7 @@ async function handleWhatsAppWebhookPost(
 
   if (!validSignature) {
     console.error("WhatsApp webhook signature validation failed.");
+
     return json({ error: "Invalid webhook signature." }, 401);
   }
 
@@ -801,14 +820,12 @@ async function handleWhatsAppWebhookPost(
         const incomingText = getIncomingWhatsAppText(message);
 
         if (!sender || !providerMessageId || !incomingText) {
-          // Ignore unsupported media and incomplete events.
           continue;
         }
 
         const conversationId = `whatsapp:${sender}`;
         const customerKey = conversationId;
 
-        // Check whether Meta has already delivered this message.
         const existing = await env.DB.prepare(
           "SELECT messages_json FROM conversations WHERE id = ?"
         )
@@ -835,7 +852,6 @@ async function handleWhatsAppWebhookPost(
           const existingMessage = oldHistory[existingMessageIndex];
 
           if (existingMessage.webhookReplySent) {
-            // Already processed and replied to. Ignore Meta's duplicate event.
             continue;
           }
 
@@ -878,7 +894,10 @@ async function handleWhatsAppWebhookPost(
               "WhatsApp message analysis failed:",
               analysisData.error
             );
-            throw new Error("Unable to analyze incoming WhatsApp message.");
+
+            throw new Error(
+              "Unable to analyze incoming WhatsApp message."
+            );
           }
 
           responseText = analysisData.response;
@@ -898,7 +917,7 @@ async function handleWhatsAppWebhookPost(
   return json({ received: true });
 }
 
-/* ---------------- END WHATSAPP INTEGRATION ---------------- */
+/* ================= END WHATSAPP INTEGRATION ================= */
 
 async function handleHistory(
   request: Request,
@@ -959,7 +978,6 @@ export default {
       });
     }
 
-    // Meta webhook verification.
     if (
       url.pathname === "/webhooks/whatsapp" &&
       request.method === "GET"
@@ -967,7 +985,6 @@ export default {
       return handleWhatsAppWebhookGet(request, env);
     }
 
-    // Incoming WhatsApp messages and status notifications.
     if (
       url.pathname === "/webhooks/whatsapp" &&
       request.method === "POST"
