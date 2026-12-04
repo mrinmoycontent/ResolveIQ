@@ -3,6 +3,8 @@ import type { Env, Order, Analysis } from "./types";
 type ChatMessage = {
   role: "user" | "assistant";
   content: string;
+  intent?: string;
+  orderNumber?: string | null;
   providerMessageId?: string;
   webhookReplySent?: boolean;
 };
@@ -36,10 +38,13 @@ type WhatsAppWebhookPayload = {
           phone_number_id?: string;
         };
         messages?: WhatsAppIncomingMessage[];
+        statuses?: unknown[];
       };
     }>;
   }>;
 };
+
+const WHATSAPP_GRAPH_VERSION = "v27.0";
 
 const json = (data: unknown, status = 200): Response =>
   new Response(JSON.stringify(data), {
@@ -50,53 +55,142 @@ const json = (data: unknown, status = 200): Response =>
     },
   });
 
+/* =====================================================
+   ORDER NUMBER AND INTENT DETECTION
+===================================================== */
+
+function normalizeText(value: string): string {
+  return value
+    .normalize("NFKC")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-");
+}
+
 function extractOrderNumber(
   message: string,
   previous?: string | null
 ): string | null {
-  const normalizedMessage = message
-    .normalize("NFKC")
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
-    .replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-");
+  const normalized = normalizeText(message);
 
-  const match = normalizedMessage
+  const match = normalized
     .toUpperCase()
     .match(/(?:^|[^A-Z0-9])ORD\s*-\s*(\d{3,})(?!\d)/);
 
-  const extracted = match?.[1] ? `ORD-${match[1]}` : null;
+  if (match?.[1]) {
+    return `ORD-${match[1]}`;
+  }
 
-  const previousNormalized = previous
-    ?.normalize("NFKC")
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
-    .replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-")
-    .replace(/\s+/g, "")
-    .toUpperCase() ?? null;
+  if (previous) {
+    const previousMatch = normalizeText(previous)
+      .toUpperCase()
+      .match(/ORD\s*-\s*(\d{3,})/);
 
-  return extracted ?? previousNormalized;
+    if (previousMatch?.[1]) {
+      return `ORD-${previousMatch[1]}`;
+    }
+  }
+
+  return null;
 }
 
-function detectIntent(message: string): string {
+function detectDirectIntent(message: string): string {
   const m = message.toLowerCase();
 
-  if (/charged twice|duplicate charge|double charge|charged two times/.test(m))
+  if (
+    /charged twice|duplicate charge|double charge|charged two times|paid twice|payment dispute/.test(
+      m
+    )
+  ) {
     return "Payment Issue";
+  }
 
-  if (/return|replacement|wrong product|wrong item/.test(m))
+  if (
+    /return|replacement|wrong product|wrong item|damaged|broken|defective|not working/.test(
+      m
+    )
+  ) {
     return "Return/Replacement";
+  }
 
-  if (/refund|money back/.test(m))
+  if (/refund|money back|reimbursement/.test(m)) {
     return "Refund";
+  }
 
-  if (/where is my order|track|tracking|order status|delivery/.test(m))
+  if (
+    /where is my order|track|tracking|order status|delivery|delivered|shipment|arrived|arrival|parcel/.test(
+      m
+    )
+  ) {
     return "Order Tracking";
+  }
 
-  if (/human|agent|representative|real person/.test(m))
+  if (/human|agent|representative|real person|speak to someone/.test(m)) {
     return "Human Support";
+  }
 
-  if (/price|feature|product information/.test(m))
+  if (/price|feature|product information|product details/.test(m)) {
     return "Product Information";
+  }
 
   return "General FAQ";
+}
+
+function getPreviousIntent(history: ChatMessage[]): string | null {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const item = history[i];
+
+    if (item.role !== "user") continue;
+
+    if (item.intent && item.intent !== "General FAQ") {
+      return item.intent;
+    }
+
+    const inferred = detectDirectIntent(item.content);
+
+    if (inferred !== "General FAQ") {
+      return inferred;
+    }
+  }
+
+  return null;
+}
+
+function isContextualFollowUp(
+  message: string,
+  hasNewOrderNumber: boolean
+): boolean {
+  const m = message.trim().toLowerCase();
+
+  if (hasNewOrderNumber) return true;
+
+  if (m.length > 250) return false;
+
+  return (
+    /^(and|also|then|so|but|why|when|where|how|what about|how about|when was|when will|why is|why was|how long|can i|can you|does it|is it|will it|what if|tell me more)\b/.test(
+      m
+    ) ||
+    /\b(it|that order|this order|the order|the refund|the item|the payment|same order|same item)\b/.test(
+      m
+    )
+  );
+}
+
+function detectIntent(
+  message: string,
+  history: ChatMessage[],
+  hasNewOrderNumber: boolean
+): string {
+  const directIntent = detectDirectIntent(message);
+
+  if (directIntent !== "General FAQ") {
+    return directIntent;
+  }
+
+  if (!isContextualFollowUp(message, hasNewOrderNumber)) {
+    return "General FAQ";
+  }
+
+  return getPreviousIntent(history) ?? "General FAQ";
 }
 
 function urgencyFor(
@@ -108,13 +202,14 @@ function urgencyFor(
   if (
     intent === "Payment Issue" ||
     intent === "Human Support" ||
-    /dispute|very late|two weeks|not arrived/.test(m)
+    /dispute|very late|two weeks|not arrived|serious complaint/.test(m)
   ) {
     return "High";
   }
 
-  if (intent === "Refund" || intent === "Return/Replacement")
+  if (intent === "Refund" || intent === "Return/Replacement") {
     return "Medium";
+  }
 
   return "Low";
 }
@@ -125,8 +220,13 @@ function isPastDate(dateValue: string | null | undefined): boolean {
   }
 
   const today = new Date().toISOString().slice(0, 10);
+
   return dateValue < today;
 }
+
+/* =====================================================
+   DATABASE ORDER LOOKUP
+===================================================== */
 
 async function getOrder(
   db: D1Database,
@@ -141,6 +241,10 @@ async function getOrder(
     .bind(orderNumber.trim().toUpperCase())
     .first<Order>();
 }
+
+/* =====================================================
+   VERIFIED RESPONSE FALLBACKS
+===================================================== */
 
 function safeFallback(input: {
   intent: string;
@@ -185,11 +289,31 @@ function safeFallback(input: {
       ? ` The recorded refund status is ${order.refund_status}.`
       : "";
 
-    if (paymentStatus.includes("duplicate charge")) {
-      return `Our records show a duplicate charge for order ${orderLabel}.${refund} This payment issue requires human review. The available order record does not confirm that an investigation has started or that a refund has been approved.`;
+    return `Our records show a duplicate charge for order ${orderLabel}.${refund} This payment issue requires human review. The available order record does not confirm that an investigation has started or that a refund has been approved.`;
+  }
+
+  if (input.intent === "Refund" && order && refundStatus !== "not applicable") {
+    return `The recorded refund status for order ${orderLabel} is ${order.refund_status}. The available order record does not confirm refund approval or a processing date.`;
+  }
+
+  if (input.intent === "Order Tracking" && order) {
+    if (orderStatus === "delivered") {
+      const tracking = order.tracking_number
+        ? ` The tracking number is ${order.tracking_number}.`
+        : "";
+
+      return `Your order ${orderLabel} is marked as Delivered.${tracking} The exact delivery date is not available in the order record.`;
     }
 
-    return `Your payment concern for order ${orderLabel} requires human review.${refund} The available order record does not confirm that an investigation has started or that a refund has been approved.`;
+    const tracking = order.tracking_number
+      ? ` The tracking number is ${order.tracking_number}.`
+      : "";
+
+    const delivery = order.expected_delivery
+      ? ` Its recorded expected delivery date is ${order.expected_delivery}.`
+      : "";
+
+    return `Your order ${orderLabel} is currently marked as ${order.order_status}.${tracking}${delivery}`;
   }
 
   if (!input.orderNumber && input.orderFound === null) {
@@ -204,8 +328,12 @@ function safeFallback(input: {
     return `I found order ${orderLabel}. Its recorded status is ${order.order_status}. The available order record does not provide enough verified information to confirm the next step, so this request needs support review.`;
   }
 
-  return "I can help with this request, but I do not have enough verified information to confirm the next step. Please check the details with support.";
+  return "I can help with this request. Please share a little more information so I can assist you.";
 }
+
+/* =====================================================
+   GROQ RESPONSE GENERATION
+===================================================== */
 
 async function groqDraft(
   env: Env,
@@ -235,6 +363,7 @@ async function groqDraft(
     orderStatus === "return requested" &&
     refundStatus === "refund pending";
 
+  // Sensitive verified cases use deterministic responses.
   if (
     pendingReturn &&
     ["Return/Replacement", "Refund"].includes(input.intent)
@@ -250,33 +379,48 @@ async function groqDraft(
     return fallback();
   }
 
+  const conversationHistory = input.history.slice(-8).map((item) => ({
+    role: item.role,
+    content: item.content,
+  }));
+
   const system = `
 You are ResolveIQ, an AI-powered e-commerce customer support assistant.
 
-Draft concise, helpful and natural support responses.
+You are participating in an ongoing WhatsApp customer conversation.
 
-STRICT RULES:
+CONVERSATION RULES:
 
-1. Use only verified information supplied in the order record.
-2. Never invent order numbers, payment details, refund status, tracking numbers or delivery dates.
-3. If orderFound is false, ask the customer to verify their order number.
-4. If orderFound is true, use the verified order information.
-5. Never claim that a refund has been processed unless the order record confirms it.
-6. Never claim an agent has been contacted or an investigation has started.
-7. Never claim to have sent a WhatsApp message unless the application actually sends it.
-8. Never invent company policies, delivery guarantees or refund timelines.
-9. Use 1-4 short sentences.
-10. Do not use email greetings or sign-offs.
-11. Do not promise future updates.
-12. Do not promise refund approval or processing.
-13. Never invent return procedures, return addresses or shipping labels.
-14. If return instructions are unavailable, tell the customer to confirm them with support before sending the item.
-15. If deliveryOverdue is true, acknowledge that the recorded delivery date has passed and that support review is required.
-16. Never present an old delivery date as a future delivery date.
+1. Treat the supplied previous messages as the customer's conversation history.
+2. Understand follow-up questions using the earlier messages.
+3. Do not ask for an order number again if a verified order number already exists in the supplied context.
+4. If the customer says "it", "that order", "the item" or "the refund", use the conversation context to understand what they mean.
+5. Do not repeat the same greeting for every message.
+6. Do not restart the conversation when the customer sends another message.
+7. If the customer changes topic, respond to the new topic while retaining relevant earlier context.
+8. Keep the response natural, friendly and concise.
 
-The response is a draft for support review.
+STRICT INFORMATION RULES:
 
-Verified context:
+9. Use only verified information supplied in the order record.
+10. Never invent order numbers, payment details, refund statuses, tracking numbers or delivery dates.
+11. If orderFound is false, explain that the order could not be found.
+12. If orderFound is true, use the verified order information.
+13. Never claim a refund has been processed unless the record confirms it.
+14. Never claim an agent has been contacted or an investigation has started.
+15. Never invent company policies, delivery guarantees or refund timelines.
+16. Do not promise future updates.
+17. Do not promise refund approval or processing.
+18. Never invent return procedures, return addresses or shipping labels.
+19. If return instructions are unavailable, ask the customer to confirm them with support before sending the item.
+20. If deliveryOverdue is true, explain that the recorded delivery date has passed.
+21. Never present an old delivery date as a future date.
+22. Use 1-4 short sentences.
+23. Do not use email greetings or sign-offs.
+
+The answer is a customer support draft.
+
+Current verified context:
 Customer message: ${input.message}
 Intent: ${input.intent}
 Urgency: ${input.urgency}
@@ -291,8 +435,11 @@ Order record: ${JSON.stringify(input.order)}
     temperature: 0.2,
     max_tokens: 250,
     messages: [
-      { role: "system" as const, content: system },
-      ...input.history.slice(-6),
+      {
+        role: "system" as const,
+        content: system,
+      },
+      ...conversationHistory,
       {
         role: "user" as const,
         content: input.message,
@@ -352,6 +499,10 @@ Order record: ${JSON.stringify(input.order)}
   }
 }
 
+/* =====================================================
+   ANALYZE CUSTOMER MESSAGE
+===================================================== */
+
 async function handleAnalyze(
   request: Request,
   env: Env
@@ -409,12 +560,16 @@ async function handleAnalyze(
     history = [];
   }
 
-  const orderNumber = extractOrderNumber(
-    message,
-    existing?.last_order_number
-  );
+  const newOrderNumber = extractOrderNumber(message);
+  const orderNumber =
+    newOrderNumber ??
+    extractOrderNumber("", existing?.last_order_number);
 
-  const intent = detectIntent(message);
+  const intent = detectIntent(
+    message,
+    history,
+    Boolean(newOrderNumber)
+  );
 
   const orderRequired = [
     "Order Tracking",
@@ -476,9 +631,12 @@ async function handleAnalyze(
     history,
   });
 
+  // Store the current message with its detected intent and order context.
   const userMessage: ChatMessage = {
     role: "user",
     content: message,
+    intent,
+    orderNumber: orderRequired ? orderNumber : null,
     ...(body.providerMessageId
       ? {
           providerMessageId: body.providerMessageId,
@@ -487,15 +645,19 @@ async function handleAnalyze(
       : {}),
   };
 
-  // Explicit literal typing fixes the reported TypeScript build failure.
+  const assistantMessage: ChatMessage = {
+    role: "assistant",
+    content: responseText,
+    intent,
+    orderNumber: orderRequired ? orderNumber : null,
+  };
+
+  // Keep a rolling conversation history.
   const updatedHistory: ChatMessage[] = [
     ...history,
     userMessage,
-    {
-      role: "assistant" as const,
-      content: responseText,
-    },
-  ].slice(-12);
+    assistantMessage,
+  ].slice(-24);
 
   await env.DB.prepare(
     `INSERT INTO conversations
@@ -510,10 +672,13 @@ async function handleAnalyze(
       conversationId,
       customerKey,
       JSON.stringify(updatedHistory),
-      orderRequired ? orderNumber : existing?.last_order_number ?? null
+      orderRequired
+        ? orderNumber
+        : existing?.last_order_number ?? null
     )
     .run();
 
+  // Create one ticket for each customer inquiry.
   const ticketId = crypto.randomUUID();
 
   await env.DB.prepare(
@@ -558,7 +723,7 @@ async function handleAnalyze(
         ? "The return is requested and the refund is pending. Human review is required."
         : humanReviewRequired
           ? "This request requires human review."
-          : "Response drafted using the available support context.",
+          : "Response drafted using the available conversation and support context.",
     order,
   };
 
@@ -571,7 +736,9 @@ async function handleAnalyze(
   });
 }
 
-/* ================= WHATSAPP INTEGRATION ================= */
+/* =====================================================
+   WHATSAPP CLOUD API
+===================================================== */
 
 function getWhatsAppBindings(env: Env): WhatsAppBindings {
   return env as Env & WhatsAppBindings;
@@ -588,6 +755,8 @@ function constantTimeEqual(a: string, b: string): boolean {
 
   return difference === 0;
 }
+
+/* ---------------- WEBHOOK SIGNATURE ---------------- */
 
 async function verifyWhatsAppSignature(
   rawBody: string,
@@ -624,6 +793,8 @@ async function verifyWhatsAppSignature(
   return constantTimeEqual(expectedSignature, suppliedSignature);
 }
 
+/* ---------------- MESSAGE EXTRACTION ---------------- */
+
 function getIncomingWhatsAppText(
   message: WhatsAppIncomingMessage
 ): string | null {
@@ -646,6 +817,8 @@ function getIncomingWhatsAppText(
   return null;
 }
 
+/* ---------------- SEND WHATSAPP MESSAGE ---------------- */
+
 async function sendWhatsAppMessage(
   env: Env,
   recipient: string,
@@ -663,7 +836,9 @@ async function sendWhatsAppMessage(
   }
 
   const response = await fetch(
-    `https://graph.facebook.com/v27.0/${encodeURIComponent(phoneNumberId)}/messages`,
+    `https://graph.facebook.com/${WHATSAPP_GRAPH_VERSION}/${encodeURIComponent(
+      phoneNumberId
+    )}/messages`,
     {
       method: "POST",
       headers: {
@@ -685,10 +860,16 @@ async function sendWhatsAppMessage(
 
   if (!response.ok) {
     const details = await response.text();
+
     console.error("WhatsApp send API error:", response.status, details);
-    throw new Error(`WhatsApp message send failed (${response.status}).`);
+
+    throw new Error(
+      `WhatsApp message send failed (${response.status}).`
+    );
   }
 }
+
+/* ---------------- MARK REPLY AS SENT ---------------- */
 
 async function markWhatsAppReplySent(
   db: D1Database,
@@ -722,11 +903,15 @@ async function markWhatsAppReplySent(
 
   await db
     .prepare(
-      "UPDATE conversations SET messages_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+      `UPDATE conversations
+       SET messages_json = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
     )
     .bind(JSON.stringify(history), conversationId)
     .run();
 }
+
+/* ---------------- WEBHOOK GET VERIFICATION ---------------- */
 
 async function handleWhatsAppWebhookGet(
   request: Request,
@@ -738,14 +923,16 @@ async function handleWhatsAppWebhookGet(
   const mode = url.searchParams.get("hub.mode");
   const suppliedToken = url.searchParams.get("hub.verify_token");
   const challenge = url.searchParams.get("hub.challenge");
+
   const expectedToken = wa.WHATSAPP_VERIFY_TOKEN;
 
   if (!expectedToken) {
     console.error("WHATSAPP_VERIFY_TOKEN is missing.");
 
-    return new Response("Webhook verify token is not configured.", {
-      status: 500,
-    });
+    return new Response(
+      "Webhook verify token is not configured.",
+      { status: 500 }
+    );
   }
 
   if (
@@ -763,10 +950,13 @@ async function handleWhatsAppWebhookGet(
     });
   }
 
-  return new Response("Webhook verification failed.", {
-    status: 403,
-  });
+  return new Response(
+    "Webhook verification failed.",
+    { status: 403 }
+  );
 }
+
+/* ---------------- WEBHOOK POST PROCESSING ---------------- */
 
 async function handleWhatsAppWebhookPost(
   request: Request,
@@ -795,7 +985,10 @@ async function handleWhatsAppWebhookPost(
   if (!validSignature) {
     console.error("WhatsApp webhook signature validation failed.");
 
-    return json({ error: "Invalid webhook signature." }, 401);
+    return json(
+      { error: "Invalid webhook signature." },
+      401
+    );
   }
 
   let payload: WhatsAppWebhookPayload;
@@ -803,7 +996,10 @@ async function handleWhatsAppWebhookPost(
   try {
     payload = JSON.parse(rawBody) as WhatsAppWebhookPayload;
   } catch {
-    return json({ error: "Invalid WhatsApp webhook JSON." }, 400);
+    return json(
+      { error: "Invalid WhatsApp webhook JSON." },
+      400
+    );
   }
 
   if (payload.object !== "whatsapp_business_account") {
@@ -814,15 +1010,46 @@ async function handleWhatsAppWebhookPost(
     for (const change of entry.changes ?? []) {
       const value = change.value;
 
-      for (const message of value?.messages ?? []) {
+      if (!value) continue;
+
+      const eventPhoneNumberId = value.metadata?.phone_number_id;
+      const configuredPhoneNumberId =
+        wa.WHATSAPP_PHONE_NUMBER_ID;
+
+      if (
+        eventPhoneNumberId &&
+        configuredPhoneNumberId &&
+        eventPhoneNumberId !== configuredPhoneNumberId
+      ) {
+        console.error(
+          "WhatsApp event received for an unexpected phone number ID."
+        );
+
+        continue;
+      }
+
+      // Status notifications are acknowledged but do not create customer replies.
+      for (const message of value.messages ?? []) {
         const sender = String(message.from ?? "").trim();
         const providerMessageId = String(message.id ?? "").trim();
         const incomingText = getIncomingWhatsAppText(message);
 
-        if (!sender || !providerMessageId || !incomingText) {
+        if (!sender || !providerMessageId) {
           continue;
         }
 
+        // This version processes text and interactive replies.
+        // Media messages are not passed to the language model.
+        if (!incomingText) {
+          console.log(
+            "Unsupported WhatsApp message type:",
+            message.type
+          );
+
+          continue;
+        }
+
+        // One continuing conversation per WhatsApp customer.
         const conversationId = `whatsapp:${sender}`;
         const customerKey = conversationId;
 
@@ -842,6 +1069,7 @@ async function handleWhatsAppWebhookPost(
           oldHistory = [];
         }
 
+        // Check for a previously received Meta message.
         const existingMessageIndex = oldHistory.findIndex(
           (item) => item.providerMessageId === providerMessageId
         );
@@ -849,19 +1077,33 @@ async function handleWhatsAppWebhookPost(
         let responseText: string | null = null;
 
         if (existingMessageIndex >= 0) {
-          const existingMessage = oldHistory[existingMessageIndex];
+          const existingMessage =
+            oldHistory[existingMessageIndex];
 
+          // Do not respond again after a successful send.
           if (existingMessage.webhookReplySent) {
             continue;
           }
 
-          const previousReply = oldHistory
-            .slice(existingMessageIndex + 1)
-            .find((item) => item.role === "assistant");
+          // Recover the already-drafted response if Meta retries
+          // after the message was saved but before sending completed.
+          for (
+            let i = existingMessageIndex + 1;
+            i < oldHistory.length;
+            i++
+          ) {
+            if (oldHistory[i].role === "user") {
+              break;
+            }
 
-          responseText = previousReply?.content ?? null;
+            if (oldHistory[i].role === "assistant") {
+              responseText = oldHistory[i].content;
+              break;
+            }
+          }
         }
 
+        // Only create a new analysis and ticket for a genuinely new message.
         if (!responseText) {
           const analysisRequest = new Request(
             "https://resolveiq.internal/api/analyze",
@@ -889,7 +1131,10 @@ async function handleWhatsAppWebhookPost(
             error?: string;
           };
 
-          if (!analysisResponse.ok || !analysisData.response) {
+          if (
+            !analysisResponse.ok ||
+            !analysisData.response
+          ) {
             console.error(
               "WhatsApp message analysis failed:",
               analysisData.error
@@ -903,8 +1148,14 @@ async function handleWhatsAppWebhookPost(
           responseText = analysisData.response;
         }
 
-        await sendWhatsAppMessage(env, sender, responseText);
+        // Send the response to the same customer.
+        await sendWhatsAppMessage(
+          env,
+          sender,
+          responseText
+        );
 
+        // Save successful delivery processing state.
         await markWhatsAppReplySent(
           env.DB,
           conversationId,
@@ -917,14 +1168,17 @@ async function handleWhatsAppWebhookPost(
   return json({ received: true });
 }
 
-/* ================= END WHATSAPP INTEGRATION ================= */
+/* =====================================================
+   CONVERSATION HISTORY API
+===================================================== */
 
 async function handleHistory(
   request: Request,
   env: Env
 ): Promise<Response> {
   const url = new URL(request.url);
-  const conversationId = url.searchParams.get("conversationId");
+  const conversationId =
+    url.searchParams.get("conversationId");
 
   if (!conversationId) {
     return json(
@@ -954,17 +1208,30 @@ async function handleHistory(
   return json({ messages });
 }
 
+/* =====================================================
+   HEALTH CHECK
+===================================================== */
+
 async function handleHealth(): Promise<Response> {
   return json({
     ok: true,
     service: "ResolveIQ",
-    version: "1.0.0",
+    version: "1.1.0",
     status: "running",
+    whatsappWebhook: true,
+    continuousConversation: true,
   });
 }
 
+/* =====================================================
+   MAIN CLOUDFLARE WORKER
+===================================================== */
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env
+  ): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
@@ -978,6 +1245,7 @@ export default {
       });
     }
 
+    // Meta webhook verification.
     if (
       url.pathname === "/webhooks/whatsapp" &&
       request.method === "GET"
@@ -985,14 +1253,21 @@ export default {
       return handleWhatsAppWebhookGet(request, env);
     }
 
+    // Incoming WhatsApp messages.
     if (
       url.pathname === "/webhooks/whatsapp" &&
       request.method === "POST"
     ) {
       try {
-        return await handleWhatsAppWebhookPost(request, env);
+        return await handleWhatsAppWebhookPost(
+          request,
+          env
+        );
       } catch (error) {
-        console.error("WhatsApp webhook processing error:", error);
+        console.error(
+          "WhatsApp webhook processing error:",
+          error
+        );
 
         return json(
           {
@@ -1006,15 +1281,26 @@ export default {
       }
     }
 
-    if (url.pathname === "/api/health" && request.method === "GET") {
+    // Existing dashboard health endpoint.
+    if (
+      url.pathname === "/api/health" &&
+      request.method === "GET"
+    ) {
       return handleHealth();
     }
 
-    if (url.pathname === "/api/analyze" && request.method === "POST") {
+    // Existing dashboard analysis endpoint.
+    if (
+      url.pathname === "/api/analyze" &&
+      request.method === "POST"
+    ) {
       try {
         return await handleAnalyze(request, env);
       } catch (error) {
-        console.error("ResolveIQ analysis error:", error);
+        console.error(
+          "ResolveIQ analysis error:",
+          error
+        );
 
         return json(
           {
@@ -1028,11 +1314,18 @@ export default {
       }
     }
 
-    if (url.pathname === "/api/history" && request.method === "GET") {
+    // Existing dashboard conversation history endpoint.
+    if (
+      url.pathname === "/api/history" &&
+      request.method === "GET"
+    ) {
       try {
         return await handleHistory(request, env);
       } catch (error) {
-        console.error("ResolveIQ history error:", error);
+        console.error(
+          "ResolveIQ history error:",
+          error
+        );
 
         return json(
           { error: "Unable to retrieve conversation history." },
