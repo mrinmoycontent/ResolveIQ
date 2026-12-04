@@ -1,15 +1,16 @@
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bot,
-  Copy,
   Send,
   ShieldCheck,
   MessageSquare,
-  PackageSearch,
   AlertTriangle,
   CheckCircle2,
   Loader2,
+  Plus,
+  PackageSearch,
+  User,
 } from "lucide-react";
 
 type Result = {
@@ -27,327 +28,902 @@ type Result = {
   status: string;
 };
 
-type ApiResponse = Result & {
+type ApiResponse = Partial<Result> & {
   error?: string;
 };
 
-const newId = () => crypto.randomUUID();
+type StoredMessage = {
+  role: "user" | "assistant";
+  content: string;
+  intent?: string;
+  orderNumber?: string | null;
+};
+
+type ChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  time: string;
+  result?: Result;
+  failed?: boolean;
+};
+
+const STORAGE_KEY = "resolveiq_active_conversation";
+
+function newConversationId(): string {
+  return crypto.randomUUID();
+}
+
+const styles = `
+* { box-sizing: border-box; }
+
+.chat-shell {
+  max-width: 1050px;
+  margin: 0 auto;
+  padding: 24px 18px;
+  color: #202938;
+}
+
+.chat-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  background: white;
+  border: 1px solid #e8edf3;
+  border-radius: 14px;
+  margin-bottom: 24px;
+}
+
+.chat-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.chat-brand-icon {
+  width: 43px;
+  height: 43px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: #eaf1ff;
+  color: #315ed5;
+}
+
+.chat-brand strong {
+  display: block;
+  font-size: 16px;
+}
+
+.chat-brand small {
+  color: #778397;
+  font-size: 12px;
+}
+
+.chat-online {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #17834e;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chat-online i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #21b46d;
+}
+
+.chat-intro {
+  margin-bottom: 22px;
+}
+
+.chat-intro .eyebrow {
+  color: #64748b;
+  font-size: 11px;
+  letter-spacing: 1.5px;
+  font-weight: 700;
+}
+
+.chat-intro h1 {
+  font-size: clamp(25px, 4vw, 34px);
+  margin: 9px 0;
+  letter-spacing: -1px;
+}
+
+.chat-intro p {
+  color: #718096;
+  font-size: 14px;
+  margin: 0;
+  line-height: 1.6;
+}
+
+.chat-card {
+  background: white;
+  border: 1px solid #e5eaf1;
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: 0 6px 25px rgba(30, 50, 80, 0.045);
+}
+
+.chat-card-head {
+  padding: 15px 19px;
+  border-bottom: 1px solid #edf0f5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.chat-card-title {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.chat-card-title strong {
+  font-size: 14px;
+}
+
+.chat-card-title small {
+  display: block;
+  color: #8a96a7;
+  font-size: 11px;
+  margin-top: 3px;
+}
+
+.chat-new-button {
+  background: white;
+  border: 1px solid #dce3ec;
+  color: #526176;
+  border-radius: 8px;
+  padding: 8px 11px;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.chat-new-button:hover {
+  background: #f5f7fa;
+}
+
+.chat-messages {
+  min-height: 330px;
+  max-height: 510px;
+  overflow-y: auto;
+  padding: 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 17px;
+  background: #fafbfd;
+}
+
+.chat-empty {
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  color: #718096;
+}
+
+.chat-empty-icon {
+  width: 54px;
+  height: 54px;
+  border-radius: 16px;
+  background: #eaf1ff;
+  color: #3965d8;
+  display: grid;
+  place-items: center;
+}
+
+.chat-empty strong {
+  color: #334155;
+  font-size: 15px;
+}
+
+.chat-empty span {
+  max-width: 300px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.chat-line {
+  width: 100%;
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+}
+
+.chat-line.user {
+  justify-content: flex-end;
+}
+
+.chat-avatar {
+  flex: 0 0 31px;
+  width: 31px;
+  height: 31px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  color: #315ed5;
+  background: #eaf1ff;
+}
+
+.chat-line.user .chat-avatar {
+  order: 2;
+  background: #e5f4ec;
+  color: #23804c;
+}
+
+.chat-content {
+  max-width: min(80%, 650px);
+}
+
+.chat-bubble {
+  padding: 12px 15px;
+  border-radius: 13px;
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-line.assistant .chat-bubble {
+  background: white;
+  border: 1px solid #e7ebf1;
+  border-top-left-radius: 4px;
+  color: #334155;
+}
+
+.chat-line.user .chat-bubble {
+  background: #e7f5ed;
+  border: 1px solid #d7eee1;
+  border-top-right-radius: 4px;
+  color: #245b3e;
+}
+
+.chat-time {
+  color: #99a3b1;
+  font-size: 10px;
+  margin-top: 5px;
+  padding: 0 3px;
+}
+
+.chat-line.user .chat-time {
+  text-align: right;
+}
+
+.chat-meta {
+  margin-top: 9px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-chip {
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #edf2f8;
+  color: #53647a;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.chat-chip.warning {
+  background: #fff0dc;
+  color: #9a5a13;
+}
+
+.chat-chip.success {
+  background: #e3f4e9;
+  color: #197747;
+}
+
+.chat-details {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: #f4f7fb;
+  border-radius: 9px;
+  font-size: 11px;
+  color: #58677d;
+  line-height: 1.7;
+}
+
+.chat-error {
+  margin: 12px 18px 0;
+  padding: 11px;
+  background: #fff1f0;
+  color: #ad3737;
+  border-radius: 8px;
+  font-size: 12px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.chat-typing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  color: #8490a0;
+  font-size: 12px;
+}
+
+.chat-composer {
+  padding: 14px 17px;
+  border-top: 1px solid #edf0f5;
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  background: white;
+}
+
+.chat-input {
+  flex: 1;
+  min-width: 0;
+  resize: vertical;
+  min-height: 48px;
+  max-height: 130px;
+  padding: 13px 14px;
+  border: 1px solid #dce3ec;
+  border-radius: 11px;
+  background: #fafbfd;
+  color: #263445;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  outline: none;
+}
+
+.chat-input:focus {
+  border-color: #7d9be5;
+  box-shadow: 0 0 0 3px rgba(49,94,213,.08);
+}
+
+.chat-input:disabled {
+  opacity: .65;
+}
+
+.chat-send {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  display: grid;
+  place-items: center;
+  background: #315ed5;
+  color: white;
+  border: 0;
+  border-radius: 11px;
+  cursor: pointer;
+}
+
+.chat-send:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.chat-send:hover:not(:disabled) {
+  background: #244bb3;
+}
+
+.chat-footer {
+  padding: 0 18px 14px;
+  background: white;
+  color: #9aa4b1;
+  font-size: 10px;
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.chat-spinner {
+  animation: chat-spin 1s linear infinite;
+}
+
+@keyframes chat-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media(max-width:600px) {
+  .chat-shell { padding: 12px 9px; }
+  .chat-header { padding: 11px; }
+  .chat-messages { padding: 16px 10px; max-height: 58vh; }
+  .chat-content { max-width: 86%; }
+  .chat-card-head { padding: 12px; }
+  .chat-new-button { padding: 7px; }
+  .chat-composer { padding: 10px; }
+}
+`;
+
+function formatTime(): string {
+  return new Date().toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
 
 export default function App() {
-  const [message, setMessage] = useState("");
-  const [result, setResult] = useState<Result | null>(null);
+  const [conversationId, setConversationId] = useState<string>(() => {
+    try {
+      return (
+        localStorage.getItem(STORAGE_KEY) ||
+        newConversationId()
+      );
+    } catch {
+      return newConversationId();
+    }
+  });
+
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(true);
   const [error, setError] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [conversationId, setConversationId] = useState(newId());
 
-  async function analyze() {
-    if (!message.trim() || busy) return;
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-    setBusy(true);
+  // Remember the active conversation ID across page refreshes.
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, conversationId);
+    } catch {
+      // The current conversation still works if browser storage is unavailable.
+    }
+  }, [conversationId]);
+
+  // Restore the saved conversation from Cloudflare D1.
+  useEffect(() => {
+    let active = true;
+
+    async function loadHistory() {
+      setLoadingHistory(true);
+      setError("");
+
+      try {
+        const response = await fetch(
+          `/api/history?conversationId=${encodeURIComponent(conversationId)}`
+        );
+
+        if (!response.ok) {
+          throw new Error("Unable to load previous conversation.");
+        }
+
+        const data = (await response.json()) as {
+          messages?: StoredMessage[];
+        };
+
+        if (!active) return;
+
+        const restored: ChatMessage[] = (data.messages ?? [])
+          .filter(
+            (item) =>
+              (item.role === "user" || item.role === "assistant") &&
+              typeof item.content === "string"
+          )
+          .map((item, index) => ({
+            id: `${conversationId}-${index}`,
+            role: item.role,
+            content: item.content,
+            time: "",
+          }));
+
+        setMessages(restored);
+      } catch (e) {
+        if (active) {
+          setError(
+            e instanceof Error
+              ? e.message
+              : "Unable to restore conversation."
+          );
+        }
+      } finally {
+        if (active) setLoadingHistory(false);
+      }
+    }
+
+    void loadHistory();
+
+    return () => {
+      active = false;
+    };
+  }, [conversationId]);
+
+  // Keep the latest message visible.
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "end",
+    });
+  }, [messages, busy]);
+
+  async function sendMessage() {
+    const submitted = draft.trim();
+
+    if (!submitted || busy || loadingHistory) return;
+
+    const userMessage: ChatMessage = {
+      id: newConversationId(),
+      role: "user",
+      content: submitted,
+      time: formatTime(),
+    };
+
+    // Clear only the input. Do not reset the conversation ID or chat history.
+    setMessages((current) => [...current, userMessage]);
+    setDraft("");
     setError("");
-    setResult(null);
+    setBusy(true);
 
     try {
-      const res = await fetch("/api/analyze", {
+      const response = await fetch("/api/analyze", {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message, conversationId }),
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          message: submitted,
+          conversationId,
+          customerKey: conversationId,
+        }),
       });
 
-      const data = (await res.json()) as ApiResponse;
+      const data = (await response.json()) as ApiResponse;
 
-      if (!res.ok) {
+      if (!response.ok) {
         throw new Error(
-          data.error || "Unable to analyze the message right now."
+          data.error || "Unable to analyze the message."
         );
       }
 
-      setResult(data);
+      if (!data.response) {
+        throw new Error("The assistant returned an empty response.");
+      }
+
+      const result = data as Result;
+
+      const assistantMessage: ChatMessage = {
+        id: newConversationId(),
+        role: "assistant",
+        content: result.response,
+        time: formatTime(),
+        result,
+      };
+
+      setMessages((current) => [
+        ...current,
+        assistantMessage,
+      ]);
     } catch (e) {
-      setError(
+      const errorMessage =
         e instanceof Error
           ? e.message
-          : "Unable to analyze the message right now."
-      );
+          : "Unable to send the message right now.";
+
+      setError(errorMessage);
+
+      setMessages((current) => [
+        ...current,
+        {
+          id: newConversationId(),
+          role: "assistant",
+          content:
+            "I could not process that message right now. Please try sending it again.",
+          time: formatTime(),
+          failed: true,
+        },
+      ]);
     } finally {
       setBusy(false);
+      textareaRef.current?.focus();
     }
   }
 
-  async function copy() {
-    if (!result) return;
-
-    await navigator.clipboard.writeText(result.response);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+  function handleKeyDown(
+    e: React.KeyboardEvent<HTMLTextAreaElement>
+  ) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void sendMessage();
+    }
   }
 
-  function clearConversation() {
+  function startNewConversation() {
     if (busy) return;
 
-    setMessage("");
-    setResult(null);
+    setDraft("");
+    setMessages([]);
     setError("");
-    setCopied(false);
-    setConversationId(newId());
+    setConversationId(newConversationId());
   }
 
   return (
-    <main className="shell">
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-icon">
-            <Bot size={22} />
-          </div>
-          <div>
-            <strong>SupportAI</strong>
-            <span>AI Customer Support Assistant</span>
-          </div>
-        </div>
-        <div className="live">
-          <i /> System ready
-        </div>
-      </header>
+    <>
+      <style>{styles}</style>
 
-      <section className="intro">
-        <div>
-          <div className="eyebrow">SUPPORT WORKSPACE</div>
-          <h1>
-            Customer support, <em>made clearer.</em>
-          </h1>
-          <p>
-            Analyze customer messages, verify sample orders and prepare a
-            response for agent review.
-          </p>
-        </div>
-        <div className="intro-mark">
-          <MessageSquare size={30} />
-        </div>
-      </section>
-
-      <section className="workspace">
-        <div className="panel input-panel">
-          <div className="panel-title">
-            <div className="section-icon">
-              <MessageSquare size={18} />
+      <main className="chat-shell">
+        <header className="chat-header">
+          <div className="chat-brand">
+            <div className="chat-brand-icon">
+              <Bot size={23} />
             </div>
             <div>
-              <h2>Customer message</h2>
-              <p>Paste the customer's inquiry below.</p>
+              <strong>ResolveIQ</strong>
+              <small>AI Customer Support Assistant</small>
             </div>
           </div>
 
-          <textarea
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
-            placeholder="Example: Where is my order ORD-1001?"
-            rows={6}
-          />
+          <div className="chat-online">
+            <i />
+            System ready
+          </div>
+        </header>
 
-          <div className="input-actions">
-            <span>{message.length}/5000 characters</span>
+        <section className="chat-intro">
+          <div className="eyebrow">CUSTOMER SUPPORT WORKSPACE</div>
+          <h1>
+            How can we <span style={{ color: "#315ed5" }}>help today?</span>
+          </h1>
+          <p>
+            Continue your conversation naturally. ResolveIQ remembers
+            the context of this chat and uses available order records
+            to assist you.
+          </p>
+        </section>
 
-            <div style={{ display: "flex", gap: "10px" }}>
-              <button
-                className="secondary"
-                onClick={clearConversation}
-                disabled={busy || (!message && !result && !error)}
-                type="button"
-              >
-                Clear
-              </button>
-
-              <button
-                className="primary"
-                onClick={analyze}
-                disabled={!message.trim() || busy}
-                type="button"
-              >
-                {busy ? (
-                  <>
-                    <Loader2 className="spin" size={16} />
-                    Analyzing…
-                  </>
-                ) : (
-                  <>
-                    Analyze message <Send size={15} />
-                  </>
-                )}
-              </button>
+        <section className="chat-card">
+          <div className="chat-card-head">
+            <div className="chat-card-title">
+              <MessageSquare size={19} color="#315ed5" />
+              <div>
+                <strong>Conversation</strong>
+                <small>
+                  {messages.length === 0
+                    ? "Start a new support conversation"
+                    : `${messages.filter((m) => m.role === "user").length} messages sent`}
+                </small>
+              </div>
             </div>
+
+            <button
+              className="chat-new-button"
+              onClick={startNewConversation}
+              disabled={busy}
+              type="button"
+            >
+              <Plus size={14} />
+              New conversation
+            </button>
+          </div>
+
+          <div className="chat-messages">
+            {loadingHistory ? (
+              <div className="chat-empty">
+                <Loader2 size={24} className="chat-spinner" />
+                <strong>Loading conversation...</strong>
+              </div>
+            ) : messages.length === 0 ? (
+              <div className="chat-empty">
+                <div className="chat-empty-icon">
+                  <Bot size={26} />
+                </div>
+                <strong>Welcome to ResolveIQ</strong>
+                <span>
+                  Send your first customer support message.
+                  You can continue chatting without clearing or restarting.
+                </span>
+              </div>
+            ) : (
+              messages.map((message) => (
+                <div
+                  key={message.id}
+                  className={`chat-line ${message.role}`}
+                >
+                  <div className="chat-avatar">
+                    {message.role === "assistant" ? (
+                      <Bot size={17} />
+                    ) : (
+                      <User size={17} />
+                    )}
+                  </div>
+
+                  <div className="chat-content">
+                    <div className="chat-bubble">
+                      {message.content}
+                    </div>
+
+                    <div className="chat-time">
+                      {message.time ||
+                        (message.role === "assistant"
+                          ? "ResolveIQ"
+                          : "Customer")}
+                    </div>
+
+                    {message.failed && (
+                      <div className="chat-meta">
+                        <span className="chat-chip warning">
+                          Response failed
+                        </span>
+                      </div>
+                    )}
+
+                    {message.result && (
+                      <>
+                        <div className="chat-meta">
+                          <span className="chat-chip">
+                            {message.result.intent}
+                          </span>
+
+                          <span
+                            className={`chat-chip ${
+                              message.result.urgency === "High"
+                                ? "warning"
+                                : ""
+                            }`}
+                          >
+                            {message.result.urgency} urgency
+                          </span>
+
+                          <span
+                            className={`chat-chip ${
+                              message.result.humanReviewRequired
+                                ? "warning"
+                                : "success"
+                            }`}
+                          >
+                            {message.result.humanReviewRequired
+                              ? "Human review required"
+                              : "AI handled"}
+                          </span>
+                        </div>
+
+                        {message.result.order && (
+                          <div className="chat-details">
+                            <b>
+                              <PackageSearch
+                                size={12}
+                                style={{
+                                  display: "inline",
+                                  marginRight: 5,
+                                }}
+                              />
+                              Order details
+                            </b>
+                            <br />
+                            Order: {message.result.order.order_number}
+                            <br />
+                            Product: {message.result.order.product}
+                            <br />
+                            Status: {message.result.order.order_status}
+                            <br />
+                            Payment: {message.result.order.payment_status}
+                            <br />
+                            Refund: {message.result.order.refund_status}
+                            <br />
+                            Tracking: {message.result.order.tracking_number}
+                          </div>
+                        )}
+
+                        {message.result.humanReviewRequired && (
+                          <div className="chat-meta">
+                            <span className="chat-chip warning">
+                              <ShieldCheck
+                                size={11}
+                                style={{
+                                  display: "inline",
+                                  marginRight: 3,
+                                }}
+                              />
+                              Ticket: Review Pending
+                            </span>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+
+            {busy && (
+              <div className="chat-typing">
+                <Loader2 size={15} className="chat-spinner" />
+                ResolveIQ is preparing a response...
+              </div>
+            )}
+
+            <div ref={messagesEndRef} />
           </div>
 
           {error && (
-            <div className="error">
+            <div className="chat-error">
               <AlertTriangle size={16} />
               {error}
             </div>
           )}
-        </div>
 
-        {result && (
-          <>
-            <div className="section-heading">
-              <div>
-                <div className="eyebrow">ANALYSIS RESULT</div>
-                <h2>Support review</h2>
-              </div>
-              <span
-                className={`status ${
-                  result.humanReviewRequired ? "warn" : "ok"
-                }`}
-              >
-                {result.status}
-              </span>
-            </div>
+          <form
+            className="chat-composer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void sendMessage();
+            }}
+          >
+            <textarea
+              ref={textareaRef}
+              className="chat-input"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder={
+                loadingHistory
+                  ? "Loading conversation..."
+                  : "Type your message here... (Enter to send)"
+              }
+              disabled={busy || loadingHistory}
+              rows={1}
+              maxLength={5000}
+            />
 
-            <div className="cards">
-              <article className="metric">
-                <span>Intent</span>
-                <strong>{result.intent}</strong>
-                <MessageSquare size={18} />
-              </article>
+            <button
+              className="chat-send"
+              type="submit"
+              aria-label="Send message"
+              disabled={!draft.trim() || busy || loadingHistory}
+            >
+              {busy ? (
+                <Loader2 size={19} className="chat-spinner" />
+              ) : (
+                <Send size={19} />
+              )}
+            </button>
+          </form>
 
-              <article className="metric">
-                <span>Urgency</span>
-                <strong>{result.urgency}</strong>
-                <AlertTriangle size={18} />
-              </article>
-
-              <article className="metric">
-                <span>Human review</span>
-                <strong>
-                  {result.humanReviewRequired ? "Required" : "Not required"}
-                </strong>
-                <ShieldCheck size={18} />
-              </article>
-            </div>
-
-            <div className="details-grid">
-              <article className="panel">
-                <div className="panel-title">
-                  <div className="section-icon">
-                    <PackageSearch size={18} />
-                  </div>
-                  <div>
-                    <h2>Order lookup</h2>
-                    <p>Exact match from the SupportAI sample dataset.</p>
-                  </div>
-                </div>
-
-                {!result.orderNumber ? (
-                  <div className="empty">No order number provided.</div>
-                ) : !result.orderFound ? (
-                  <div className="empty">
-                    Order <b>{result.orderNumber}</b> was not found in the
-                    sample records.
-                  </div>
-                ) : (
-                  <dl className="order-data">
-                    <dt>Order number</dt>
-                    <dd>{result.order?.order_number}</dd>
-
-                    <dt>Product</dt>
-                    <dd>{result.order?.product}</dd>
-
-                    <dt>Order status</dt>
-                    <dd>{result.order?.order_status}</dd>
-
-                    <dt>Payment</dt>
-                    <dd>{result.order?.payment_status}</dd>
-
-                    <dt>Refund</dt>
-                    <dd>{result.order?.refund_status || "Not recorded"}</dd>
-
-                    <dt>Tracking</dt>
-                    <dd>
-                      {result.order?.tracking_number || "Not available"}
-                    </dd>
-
-                    <dt>Expected delivery</dt>
-                    <dd>
-                      {result.order?.expected_delivery || "Not provided"}
-                    </dd>
-                  </dl>
-                )}
-              </article>
-
-              <article className="panel response-panel">
-                <div className="panel-title">
-                  <div className="section-icon green">
-                    <Bot size={18} />
-                  </div>
-                  <div>
-                    <h2>AI drafted response</h2>
-                    <p>Review before sending to the customer.</p>
-                  </div>
-                </div>
-
-                <div className="chat-preview">
-                  <div className="chat-label">
-                    WHATSAPP PREVIEW <span>Just now</span>
-                  </div>
-                  <div className="bubble">{result.response}</div>
-                </div>
-
-                <div className="response-actions">
-                  <button className="secondary" onClick={copy} type="button">
-                    <Copy size={15} />
-                    {copied ? "Copied!" : "Copy response"}
-                  </button>
-                  <span>
-                    <ShieldCheck size={14} /> Not sent to WhatsApp
-                  </span>
-                </div>
-              </article>
-            </div>
-
-            <div className="notice">
-              <AlertTriangle size={17} />
-              <div>
-                <b>
-                  {result.humanReviewRequired
-                    ? "Human review required"
-                    : "Agent review recommended"}
-                </b>
-                <p>
-                  {result.reason} This prototype drafts responses only; it
-                  does not send messages or contact an agent.
-                </p>
-              </div>
-            </div>
-
-            <div className="bottom-actions">
-              <button
-                className="text-button"
-                onClick={clearConversation}
-                type="button"
-              >
-                Start new conversation
-              </button>
-              <span>Ticket ID: {result.ticketId.slice(0, 8)}</span>
-            </div>
-          </>
-        )}
-
-        {!result && !busy && (
-          <div className="empty-state">
-            <div>
-              <CheckCircle2 size={22} />
-            </div>
-            <b>Ready for your first message</b>
-            <span>
-              Enter a customer inquiry to begin the support workflow.
-            </span>
+          <div className="chat-footer">
+            <span>Shift + Enter for a new line</span>
+            <span>{draft.length}/5000</span>
           </div>
-        )}
-      </section>
+        </section>
 
-      <footer>
-        SupportAI prototype · Sample order records · Human approval required
-        for sensitive cases
-      </footer>
-    </main>
+        <footer
+          style={{
+            textAlign: "center",
+            marginTop: 18,
+            fontSize: 11,
+            color: "#97a1af",
+            lineHeight: 1.7,
+          }}
+        >
+          ResolveIQ · Sample order records · Human approval required
+          for sensitive cases
+          <br />
+          <ShieldCheck
+            size={12}
+            style={{ display: "inline", marginRight: 4 }}
+          />
+          Responses are drafts; messages sent through the dashboard
+          are not sent to WhatsApp.
+          <CheckCircle2
+            size={12}
+            style={{
+              display: "inline",
+              marginLeft: 7,
+              marginRight: 4,
+            }}
+          />
+          Conversation history is retained in D1.
+        </footer>
+      </main>
+    </>
   );
 }
