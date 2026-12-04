@@ -1,17 +1,18 @@
 import type { Env, Order, Analysis } from "./types";
 
-type WorkerEnv = Env & {
-  WHATSAPP_ACCESS_TOKEN: string;
-  WHATSAPP_PHONE_NUMBER_ID: string;
-  WHATSAPP_BUSINESS_ACCOUNT_ID: string;
-  WHATSAPP_VERIFY_TOKEN: string;
-  WHATSAPP_APP_SECRET: string;
+type WhatsAppBindings = {
+  WHATSAPP_ACCESS_TOKEN?: string;
+  WHATSAPP_PHONE_NUMBER_ID?: string;
+  WHATSAPP_BUSINESS_ACCOUNT_ID?: string;
+  WHATSAPP_VERIFY_TOKEN?: string;
+  WHATSAPP_APP_SECRET?: string;
+  WHATSAPP_GRAPH_API_VERSION?: string;
 };
 
 type ChatMessage = {
   role: "user" | "assistant";
   content: string;
-  externalMessageId?: string;
+  providerMessageId?: string;
 };
 
 type WhatsAppMessage = {
@@ -19,14 +20,14 @@ type WhatsAppMessage = {
   from?: string;
   type?: string;
   text?: { body?: string };
-  button?: { text?: string };
   interactive?: {
     button_reply?: { title?: string };
     list_reply?: { title?: string };
   };
+  button?: { text?: string };
 };
 
-type WhatsAppPayload = {
+type WhatsAppWebhookPayload = {
   object?: string;
   entry?: Array<{
     id?: string;
@@ -42,14 +43,6 @@ type WhatsAppPayload = {
   }>;
 };
 
-type WhatsAppAnalysisResult = {
-  response?: string;
-  duplicate?: boolean;
-};
-
-const GRAPH_API_VERSION = "v27.0";
-const WHATSAPP_WEBHOOK_PATH = "/api/whatsapp/webhook";
-
 const json = (data: unknown, status = 200): Response =>
   new Response(JSON.stringify(data), {
     status,
@@ -63,12 +56,12 @@ function extractOrderNumber(
   message: string,
   previous?: string | null
 ): string | null {
-  const normalizedMessage = message
+  const normalized = message
     .normalize("NFKC")
     .replace(/[\u200B-\u200D\uFEFF]/g, "")
     .replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-");
 
-  const match = normalizedMessage
+  const match = normalized
     .toUpperCase()
     .match(/(?:^|[^A-Z0-9])ORD\s*-\s*(\d{3,})(?!\d)/);
 
@@ -87,31 +80,23 @@ function extractOrderNumber(
 function detectIntent(message: string): string {
   const m = message.toLowerCase();
 
-  if (
-    /charged twice|duplicate charge|double charge|charged two times/.test(m)
-  ) {
+  if (/charged twice|duplicate charge|double charge|charged two times/.test(m))
     return "Payment Issue";
-  }
 
-  if (/return|replacement|wrong product|wrong item/.test(m)) {
+  if (/return|replacement|wrong product|wrong item/.test(m))
     return "Return/Replacement";
-  }
 
-  if (/refund|money back/.test(m)) {
+  if (/refund|money back/.test(m))
     return "Refund";
-  }
 
-  if (/where is my order|track|tracking|order status|delivery/.test(m)) {
+  if (/where is my order|track|tracking|order status|delivery/.test(m))
     return "Order Tracking";
-  }
 
-  if (/human|agent|representative|real person/.test(m)) {
+  if (/human|agent|representative|real person/.test(m))
     return "Human Support";
-  }
 
-  if (/price|feature|product information/.test(m)) {
+  if (/price|feature|product information/.test(m))
     return "Product Information";
-  }
 
   return "General FAQ";
 }
@@ -130,9 +115,8 @@ function urgencyFor(
     return "High";
   }
 
-  if (intent === "Refund" || intent === "Return/Replacement") {
+  if (intent === "Refund" || intent === "Return/Replacement")
     return "Medium";
-  }
 
   return "Low";
 }
@@ -160,9 +144,9 @@ async function getOrder(
     .first<Order>();
 }
 
-/* -------------------------------------------------------
-   AI RESPONSE GENERATION AND SAFEGUARDS
-------------------------------------------------------- */
+/* =========================================================
+   VERIFIED RESPONSE GENERATION
+========================================================= */
 
 async function groqDraft(
   env: Env,
@@ -180,24 +164,23 @@ async function groqDraft(
   const orderLabel = input.orderNumber ?? "your order";
   const order = input.order;
 
-  const verifiedOrderStatus = String(order?.order_status ?? "")
+  const orderStatus = String(order?.order_status ?? "")
     .trim()
     .toLowerCase();
 
-  const verifiedRefundStatus = String(order?.refund_status ?? "")
+  const refundStatus = String(order?.refund_status ?? "")
     .trim()
     .toLowerCase();
 
-  const verifiedPaymentStatus = String(order?.payment_status ?? "")
+  const paymentStatus = String(order?.payment_status ?? "")
     .trim()
     .toLowerCase();
 
   const pendingReturnRefund =
     Boolean(order) &&
-    verifiedOrderStatus === "return requested" &&
-    verifiedRefundStatus === "refund pending";
+    orderStatus === "return requested" &&
+    refundStatus === "refund pending";
 
-  // ORD-1003: deterministic return/refund response.
   if (
     pendingReturnRefund &&
     ["Return/Replacement", "Refund"].includes(input.intent)
@@ -205,20 +188,18 @@ async function groqDraft(
     return `Your return request for order ${orderLabel} has been recorded, and the current refund status is Pending. The return procedure has not been verified in the available order record, so please confirm the instructions with support before sending the item back.`;
   }
 
-  // ORD-1004: deterministic duplicate-payment response.
   if (input.intent === "Payment Issue" && order) {
     const recordedRefund = order.refund_status
       ? ` The recorded refund status is ${order.refund_status}.`
       : "";
 
-    if (verifiedPaymentStatus.includes("duplicate charge")) {
+    if (paymentStatus.includes("duplicate charge")) {
       return `Our records show a duplicate charge for order ${orderLabel}.${recordedRefund} This payment issue requires human review. The available order record does not confirm that an investigation has started or that a refund has been approved.`;
     }
 
     return `Your payment concern for order ${orderLabel} requires human review.${recordedRefund} The available order record does not confirm that an investigation has started or that a refund has been approved.`;
   }
 
-  // Verified-data fallback if Groq is unavailable.
   const safeFallback = (): string => {
     if (input.deliveryOverdue && order) {
       return `Your order ${orderLabel} was shipped, but its expected delivery date of ${order.expected_delivery} has passed. We understand your concern. This shipment requires support review so its current status can be verified.`;
@@ -258,42 +239,34 @@ async function groqDraft(
   const system = `
 You are ResolveIQ, an AI-powered e-commerce customer support assistant.
 
-Your job is to draft concise, helpful and natural customer support responses.
+Draft concise, polite and natural customer support responses.
 
-STRICT INFORMATION RULES:
+STRICT RULES:
 
-1. Use only verified information supplied in the order record.
-2. Never invent order numbers, payment details, refund status, tracking numbers, delivery dates or customer details.
-3. If orderFound is false, explain that the order could not be found and ask the customer to verify the order number.
-4. If an order number is required but missing, ask the customer to provide it.
-5. If orderFound is true, use the verified order information to answer the customer.
-6. Never claim that a refund has been processed unless the supplied record confirms it.
-7. Never claim that an agent has been contacted or an investigation has started.
-8. Payment disputes and duplicate charges require human review.
-9. Do not invent company policies, delivery guarantees or refund timelines.
-10. Keep responses natural, polite and concise.
-11. Use 1-4 short sentences.
-12. Never promise a future update or refund processing.
-13. Never invent return procedures or shipping labels.
-14. If a human agent is requested, acknowledge it without claiming a transfer.
+1. Use only verified information from the supplied order record.
+2. Never invent order numbers, payment details, refunds, tracking numbers or delivery dates.
+3. If an order cannot be found, ask the customer to verify its number.
+4. Never claim a refund has been processed unless confirmed by the record.
+5. Never claim an agent has been contacted or an investigation has started.
+6. Never invent company policies or refund timelines.
+7. Never invent return instructions, labels, addresses or pickup arrangements.
+8. Never promise that a pending refund will be processed or approved.
+9. Never promise a future update.
+10. If return instructions are unavailable, ask the customer to confirm them with support before sending the item.
+11. If delivery is overdue, explain that the recorded delivery date has passed.
+12. Do not invent another delivery date.
+13. Use 1-4 short sentences.
+14. No email greetings or sign-offs.
+15. The response is a draft for support review.
 
-OVERDUE DELIVERY RULES:
-
-15. If deliveryOverdue is true, explain that the recorded delivery date has passed.
-16. Do not invent a replacement delivery date.
-17. Explain that the case requires support review.
-18. Never claim that a support investigation has started.
-
-The response is a draft for a support agent to review.
-
-Current verified context:
-- Customer message: ${input.message}
-- Detected intent: ${input.intent}
-- Urgency: ${input.urgency}
-- Order number: ${input.orderNumber ?? "Not provided"}
-- Order found: ${input.orderFound === null ? "Not applicable" : input.orderFound}
-- Delivery overdue: ${input.deliveryOverdue}
-- Verified order record: ${JSON.stringify(input.order)}
+Verified context:
+Customer message: ${input.message}
+Intent: ${input.intent}
+Urgency: ${input.urgency}
+Order number: ${input.orderNumber ?? "Not provided"}
+Order found: ${input.orderFound}
+Delivery overdue: ${input.deliveryOverdue}
+Order record: ${JSON.stringify(order)}
 `;
 
   const payload = {
@@ -308,23 +281,13 @@ Current verified context:
       ...input.history.slice(-6),
       {
         role: "user" as const,
-        content: JSON.stringify({
-          customerMessage: input.message,
-          detectedIntent: input.intent,
-          urgency: input.urgency,
-          orderNumber: input.orderNumber,
-          orderFound: input.orderFound,
-          deliveryOverdue: input.deliveryOverdue,
-          verifiedOrderRecord: input.order,
-        }),
+        content: input.message,
       },
     ],
   };
 
-  let response: Response;
-
   try {
-    response = await fetch(
+    const response = await fetch(
       "https://api.groq.com/openai/v1/chat/completions",
       {
         method: "POST",
@@ -335,61 +298,50 @@ Current verified context:
         body: JSON.stringify(payload),
       }
     );
-  } catch (error) {
-    console.error("Groq network error:", error);
-    return safeFallback();
-  }
 
-  if (!response.ok) {
-    const errorDetails = await response.text();
-    console.error("Groq API error:", response.status, errorDetails);
-    return safeFallback();
-  }
+    if (!response.ok) {
+      console.error("Groq API error:", response.status);
+      return safeFallback();
+    }
 
-  let data: {
-    choices?: Array<{
-      message?: {
-        content?: string;
-      };
-    }>;
-  };
+    const data = (await response.json()) as {
+      choices?: Array<{
+        message?: { content?: string };
+      }>;
+    };
 
-  try {
-    data = (await response.json()) as typeof data;
-  } catch (error) {
-    console.error("Groq returned invalid JSON:", error);
-    return safeFallback();
-  }
+    const result = data.choices?.[0]?.message?.content;
 
-  const result = data.choices?.[0]?.message?.content;
+    if (typeof result !== "string" || !result.trim()) {
+      return safeFallback();
+    }
 
-  if (typeof result !== "string" || !result.trim()) {
-    console.error("Groq returned an empty response.");
-    return safeFallback();
-  }
+    const draft = result.trim();
 
-  const draft = result.trim();
+    const incompleteEnding =
+      /\b(and|or|but|as|with|to|for|of|the|a|an|we|our|have|has|will|when|once)\s*[,;:]?\s*$/i.test(
+        draft
+      );
 
-  const incompleteEnding =
-    /\b(and|or|but|as|with|to|for|of|the|a|an|we|our|have|has|will|when|once)\s*[,;:]?\s*$/i.test(
-      draft
-    );
+    const unsupportedPromise =
+      /\b(we(?:'ll| will) update you|we will keep you updated|as soon as we have|refund will be issued|will have our team review|our team will investigate|investigation has started)\b/i.test(
+        draft
+      );
 
-  const unsupportedPromise =
-    /\b(we(?:'ll| will) update you|we will keep you updated|as soon as we have|refund will be issued|will have our team review|our team will investigate|investigation has started)\b/i.test(
-      draft
-    );
+    if (incompleteEnding || unsupportedPromise) {
+      return safeFallback();
+    }
 
-  if (!incompleteEnding && !unsupportedPromise) {
     return draft;
+  } catch (error) {
+    console.error("Groq request failed:", error);
+    return safeFallback();
   }
-
-  return safeFallback();
 }
 
-/* -------------------------------------------------------
-   ANALYZE CUSTOMER MESSAGE AND CREATE SUPPORT TICKET
-------------------------------------------------------- */
+/* =========================================================
+   EXISTING RESOLVEIQ ANALYSIS AND TICKET WORKFLOW
+========================================================= */
 
 async function handleAnalyze(
   request: Request,
@@ -399,7 +351,7 @@ async function handleAnalyze(
     message?: string;
     conversationId?: string;
     customerKey?: string;
-    externalMessageId?: string;
+    providerMessageId?: string;
   };
 
   try {
@@ -420,9 +372,6 @@ async function handleAnalyze(
       400
     );
   }
-
-  const externalMessageId =
-    String(body.externalMessageId ?? "").trim() || null;
 
   const conversationId =
     String(body.conversationId ?? "").trim() || crypto.randomUUID();
@@ -451,14 +400,23 @@ async function handleAnalyze(
     history = [];
   }
 
-  // Protect against Meta webhook retries processing the same message twice.
-  if (
-    externalMessageId &&
-    history.some(
-      (entry) => entry.externalMessageId === externalMessageId
-    )
-  ) {
-    return json({ ok: true, duplicate: true });
+  // Prevent processing the same WhatsApp webhook message repeatedly.
+  if (body.providerMessageId) {
+    const duplicateIndex = history.findIndex(
+      (item) => item.providerMessageId === body.providerMessageId
+    );
+
+    if (duplicateIndex >= 0) {
+      const previousResponse = history
+        .slice(duplicateIndex + 1)
+        .find((item) => item.role === "assistant")?.content ?? "";
+
+      return json({
+        duplicateMessage: true,
+        response: previousResponse,
+        conversationId,
+      });
+    }
   }
 
   const orderNumber = extractOrderNumber(
@@ -537,7 +495,9 @@ async function handleAnalyze(
     {
       role: "user",
       content: message,
-      ...(externalMessageId ? { externalMessageId } : {}),
+      ...(body.providerMessageId
+        ? { providerMessageId: body.providerMessageId }
+        : {}),
     },
     {
       role: "assistant",
@@ -619,56 +579,24 @@ async function handleAnalyze(
   });
 }
 
-/* -------------------------------------------------------
-   WHATSAPP MESSAGE EXTRACTION
-------------------------------------------------------- */
+/* =========================================================
+   WHATSAPP SIGNATURE VERIFICATION
+========================================================= */
 
-function extractWhatsAppText(
-  message: WhatsAppMessage
-): string | null {
-  if (message.type === "text") {
-    return message.text?.body?.trim() || null;
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+
+  let difference = 0;
+
+  for (let i = 0; i < a.length; i++) {
+    difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
 
-  if (message.type === "button") {
-    return message.button?.text?.trim() || null;
-  }
-
-  if (message.type === "interactive") {
-    return (
-      message.interactive?.button_reply?.title?.trim() ||
-      message.interactive?.list_reply?.title?.trim() ||
-      null
-    );
-  }
-
-  return null;
-}
-
-/* -------------------------------------------------------
-   WHATSAPP SIGNATURE VALIDATION
-------------------------------------------------------- */
-
-function hexToBytes(hex: string): Uint8Array | null {
-  if (
-    !hex ||
-    hex.length % 2 !== 0 ||
-    !/^[0-9a-f]+$/i.test(hex)
-  ) {
-    return null;
-  }
-
-  const bytes = new Uint8Array(hex.length / 2);
-
-  for (let i = 0; i < hex.length; i += 2) {
-    bytes[i / 2] = parseInt(hex.slice(i, i + 2), 16);
-  }
-
-  return bytes;
+  return difference === 0;
 }
 
 async function verifyWhatsAppSignature(
-  rawBody: ArrayBuffer,
+  rawBody: string,
   signatureHeader: string | null,
   appSecret: string
 ): Promise<boolean> {
@@ -676,60 +604,61 @@ async function verifyWhatsAppSignature(
     return false;
   }
 
-  const signatureHex = signatureHeader.slice(7);
-  const signatureBytes = hexToBytes(signatureHex);
+  const suppliedSignature = signatureHeader.slice(7).toLowerCase();
 
-  if (!signatureBytes) {
+  if (!/^[a-f0-9]{64}$/.test(suppliedSignature)) {
     return false;
   }
 
-  try {
-    const key = await crypto.subtle.importKey(
-      "raw",
-      new TextEncoder().encode(appSecret),
-      {
-        name: "HMAC",
-        hash: "SHA-256",
-      },
-      false,
-      ["verify"]
-    );
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(appSecret),
+    {
+      name: "HMAC",
+      hash: "SHA-256",
+    },
+    false,
+    ["sign"]
+  );
 
-    return await crypto.subtle.verify(
-      "HMAC",
-      key,
-      signatureBytes,
-      rawBody
-    );
-  } catch (error) {
-    console.error("WhatsApp signature verification error:", error);
-    return false;
-  }
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(rawBody)
+  );
+
+  const expectedSignature = Array.from(new Uint8Array(signature))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+
+  return constantTimeEqual(
+    suppliedSignature,
+    expectedSignature
+  );
 }
 
-/* -------------------------------------------------------
-   SEND WHATSAPP TEXT MESSAGE
-------------------------------------------------------- */
+/* =========================================================
+   WHATSAPP OUTGOING MESSAGE
+========================================================= */
 
 async function sendWhatsAppText(
-  env: WorkerEnv,
+  env: WhatsAppBindings,
   recipient: string,
-  message: string
+  messageText: string
 ): Promise<void> {
-  const endpoint =
-    `https://graph.facebook.com/${GRAPH_API_VERSION}/` +
-    `${encodeURIComponent(env.WHATSAPP_PHONE_NUMBER_ID)}/messages`;
+  if (!env.WHATSAPP_ACCESS_TOKEN) {
+    throw new Error("WHATSAPP_ACCESS_TOKEN is missing.");
+  }
 
-  const payload = {
-    messaging_product: "whatsapp",
-    recipient_type: "individual",
-    to: recipient,
-    type: "text",
-    text: {
-      preview_url: false,
-      body: message.slice(0, 4096),
-    },
-  };
+  if (!env.WHATSAPP_PHONE_NUMBER_ID) {
+    throw new Error("WHATSAPP_PHONE_NUMBER_ID is missing.");
+  }
+
+  const apiVersion = env.WHATSAPP_GRAPH_API_VERSION || "v27.0";
+
+  const endpoint =
+    `https://graph.facebook.com/${apiVersion}/` +
+    `${env.WHATSAPP_PHONE_NUMBER_ID}/messages`;
 
   const response = await fetch(endpoint, {
     method: "POST",
@@ -737,259 +666,252 @@ async function sendWhatsAppText(
       authorization: `Bearer ${env.WHATSAPP_ACCESS_TOKEN}`,
       "content-type": "application/json",
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: recipient,
+      type: "text",
+      text: {
+        preview_url: false,
+        body: messageText,
+      },
+    }),
   });
 
   if (!response.ok) {
     const errorDetails = await response.text();
 
     console.error(
-      "WhatsApp send message failed:",
+      "WhatsApp send error:",
       response.status,
       errorDetails
     );
 
     throw new Error(
-      `WhatsApp message send failed with status ${response.status}.`
+      `WhatsApp API send failed with status ${response.status}.`
     );
   }
 }
 
-/* -------------------------------------------------------
-   PROCESS INCOMING WHATSAPP EVENTS
-------------------------------------------------------- */
+/* =========================================================
+   WHATSAPP WEBHOOK VERIFICATION - GET
+========================================================= */
 
-async function processWhatsAppPayload(
-  payload: WhatsAppPayload,
-  env: WorkerEnv
-): Promise<void> {
+async function handleWhatsAppVerification(
+  request: Request,
+  env: WhatsAppBindings
+): Promise<Response> {
+  const url = new URL(request.url);
+
+  const mode = url.searchParams.get("hub.mode");
+  const verifyToken = url.searchParams.get("hub.verify_token");
+  const challenge = url.searchParams.get("hub.challenge");
+
+  if (!env.WHATSAPP_VERIFY_TOKEN) {
+    return new Response("Webhook verification token is not configured.", {
+      status: 500,
+    });
+  }
+
+  if (
+    mode === "subscribe" &&
+    verifyToken === env.WHATSAPP_VERIFY_TOKEN &&
+    challenge
+  ) {
+    return new Response(challenge, {
+      status: 200,
+      headers: {
+        "content-type": "text/plain",
+      },
+    });
+  }
+
+  return new Response("Webhook verification failed.", {
+    status: 403,
+  });
+}
+
+/* =========================================================
+   WHATSAPP MESSAGE EXTRACTION
+========================================================= */
+
+function extractWhatsAppText(
+  message: WhatsAppMessage
+): string | null {
+  if (message.type === "text" && message.text?.body) {
+    return message.text.body.trim();
+  }
+
+  if (message.interactive?.button_reply?.title) {
+    return message.interactive.button_reply.title.trim();
+  }
+
+  if (message.interactive?.list_reply?.title) {
+    return message.interactive.list_reply.title.trim();
+  }
+
+  if (message.button?.text) {
+    return message.button.text.trim();
+  }
+
+  return null;
+}
+
+/* =========================================================
+   WHATSAPP WEBHOOK - POST
+========================================================= */
+
+async function handleWhatsAppWebhook(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  const waEnv = env as Env & WhatsAppBindings;
+
+  if (
+    !waEnv.WHATSAPP_ACCESS_TOKEN ||
+    !waEnv.WHATSAPP_PHONE_NUMBER_ID ||
+    !waEnv.WHATSAPP_APP_SECRET ||
+    !waEnv.WHATSAPP_VERIFY_TOKEN
+  ) {
+    return json(
+      { error: "WhatsApp configuration is incomplete." },
+      500
+    );
+  }
+
+  const rawBody = await request.text();
+
+  const validSignature = await verifyWhatsAppSignature(
+    rawBody,
+    request.headers.get("x-hub-signature-256"),
+    waEnv.WHATSAPP_APP_SECRET
+  );
+
+  if (!validSignature) {
+    return json(
+      { error: "Invalid WhatsApp webhook signature." },
+      401
+    );
+  }
+
+  let payload: WhatsAppWebhookPayload;
+
+  try {
+    payload = JSON.parse(rawBody) as WhatsAppWebhookPayload;
+  } catch {
+    return json({ error: "Invalid webhook JSON." }, 400);
+  }
+
   if (payload.object !== "whatsapp_business_account") {
-    return;
+    return json({ received: true });
   }
 
   for (const entry of payload.entry ?? []) {
-    // Process only events for the configured WhatsApp Business Account.
     if (
+      waEnv.WHATSAPP_BUSINESS_ACCOUNT_ID &&
       entry.id &&
-      env.WHATSAPP_BUSINESS_ACCOUNT_ID &&
-      entry.id !== env.WHATSAPP_BUSINESS_ACCOUNT_ID
+      entry.id !== waEnv.WHATSAPP_BUSINESS_ACCOUNT_ID
     ) {
+      console.warn("Ignoring webhook for an unexpected WhatsApp account.");
       continue;
     }
 
     for (const change of entry.changes ?? []) {
-      if (change.field !== "messages") {
-        continue;
-      }
+      if (change.field !== "messages") continue;
 
       const value = change.value;
 
-      if (!value) {
-        continue;
-      }
+      if (!value) continue;
 
-      const incomingPhoneNumberId =
+      const metadataPhoneId =
         value.metadata?.phone_number_id;
 
-      // Ignore messages received on an unexpected phone-number asset.
       if (
-        incomingPhoneNumberId &&
-        incomingPhoneNumberId !== env.WHATSAPP_PHONE_NUMBER_ID
+        metadataPhoneId &&
+        metadataPhoneId !== waEnv.WHATSAPP_PHONE_NUMBER_ID
       ) {
+        console.warn("Ignoring webhook for an unexpected phone number.");
         continue;
       }
 
       for (const incomingMessage of value.messages ?? []) {
-        const sender = String(incomingMessage.from ?? "").trim();
-        const externalMessageId =
-          String(incomingMessage.id ?? "").trim();
+        const sender = incomingMessage.from;
+        const providerMessageId = incomingMessage.id;
 
-        if (!sender || !externalMessageId) {
+        if (!sender || !providerMessageId) continue;
+
+        const incomingText = extractWhatsAppText(incomingMessage);
+
+        // This initial integration handles text and interactive replies.
+        if (!incomingText) {
+          await sendWhatsAppText(
+            waEnv,
+            sender,
+            "Thank you for contacting ResolveIQ. This support assistant currently handles text messages. Please describe your issue in a text message so I can help."
+          );
+
           continue;
         }
 
-        try {
-          const customerMessage =
-            extractWhatsAppText(incomingMessage);
+        const conversationId = `whatsapp-${sender}`;
 
-          // The current prototype handles text, button and list replies.
-          if (!customerMessage) {
-            await sendWhatsAppText(
-              env,
-              sender,
-              "Thank you for contacting ResolveIQ. Please send your question as a text message so I can check your order and assist you."
-            );
-
-            continue;
+        const analysisRequest = new Request(
+          "https://resolveiq.internal/api/analyze",
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              message: incomingText,
+              conversationId,
+              customerKey: sender,
+              providerMessageId,
+            }),
           }
+        );
 
-          // Keep a stable conversation for each WhatsApp sender.
-          const conversationId = `whatsapp-${sender}`;
+        const analysisResponse = await handleAnalyze(
+          analysisRequest,
+          env
+        );
 
-          const analyzeRequest = new Request(
-            "https://resolveiq.internal/api/analyze",
-            {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-              },
-              body: JSON.stringify({
-                message: customerMessage,
-                conversationId,
-                customerKey: sender,
-                externalMessageId,
-              }),
-            }
-          );
+        const analysis = (await analysisResponse.json()) as {
+          error?: string;
+          response?: string;
+          duplicateMessage?: boolean;
+        };
 
-          const analysisResponse = await handleAnalyze(
-            analyzeRequest,
-            env
-          );
-
-          if (!analysisResponse.ok) {
-            throw new Error(
-              `ResolveIQ analysis returned HTTP ${analysisResponse.status}.`
-            );
-          }
-
-          const analysis =
-            (await analysisResponse.json()) as WhatsAppAnalysisResult;
-
-          // A repeated Meta webhook event must not send another reply.
-          if (analysis.duplicate) {
-            continue;
-          }
-
-          if (
-            typeof analysis.response !== "string" ||
-            !analysis.response.trim()
-          ) {
-            throw new Error("ResolveIQ generated an empty response.");
-          }
-
-          // Send the generated response to the same WhatsApp sender.
-          await sendWhatsAppText(
-            env,
-            sender,
-            analysis.response
-          );
-
-          console.log(
-            "ResolveIQ WhatsApp message processed:",
-            externalMessageId
-          );
-        } catch (error) {
-          // Keep webhook processing alive for other messages.
-          console.error(
-            "WhatsApp incoming message processing failed:",
-            error
+        if (!analysisResponse.ok) {
+          throw new Error(
+            analysis.error || "ResolveIQ analysis failed."
           );
         }
+
+        if (
+          typeof analysis.response !== "string" ||
+          !analysis.response.trim()
+        ) {
+          throw new Error("ResolveIQ returned an empty response.");
+        }
+
+        // The same message ID returns its previously saved response
+        // instead of creating another ticket.
+        await sendWhatsAppText(
+          waEnv,
+          sender,
+          analysis.response
+        );
       }
     }
   }
+
+  return json({ received: true });
 }
 
-/* -------------------------------------------------------
-   WHATSAPP WEBHOOK GET VERIFICATION AND POST HANDLER
-------------------------------------------------------- */
-
-async function handleWhatsAppWebhook(
-  request: Request,
-  env: WorkerEnv,
-  ctx: ExecutionContext
-): Promise<Response> {
-  if (request.method === "GET") {
-    const url = new URL(request.url);
-
-    const mode = url.searchParams.get("hub.mode");
-    const verifyToken = url.searchParams.get("hub.verify_token");
-    const challenge = url.searchParams.get("hub.challenge");
-
-    if (!env.WHATSAPP_VERIFY_TOKEN) {
-      return new Response("Webhook verification token is not configured.", {
-        status: 500,
-      });
-    }
-
-    if (
-      mode === "subscribe" &&
-      verifyToken === env.WHATSAPP_VERIFY_TOKEN &&
-      challenge
-    ) {
-      return new Response(challenge, {
-        status: 200,
-        headers: {
-          "content-type": "text/plain; charset=utf-8",
-        },
-      });
-    }
-
-    return new Response("Webhook verification failed.", {
-      status: 403,
-    });
-  }
-
-  if (request.method === "POST") {
-    if (
-      !env.WHATSAPP_APP_SECRET ||
-      !env.WHATSAPP_ACCESS_TOKEN ||
-      !env.WHATSAPP_PHONE_NUMBER_ID ||
-      !env.WHATSAPP_BUSINESS_ACCOUNT_ID
-    ) {
-      return json(
-        { error: "WhatsApp configuration is incomplete." },
-        500
-      );
-    }
-
-    // Read the original bytes before parsing JSON.
-    const rawBody = await request.arrayBuffer();
-
-    const signature = request.headers.get("X-Hub-Signature-256");
-
-    const signatureValid = await verifyWhatsAppSignature(
-      rawBody,
-      signature,
-      env.WHATSAPP_APP_SECRET
-    );
-
-    if (!signatureValid) {
-      return json({ error: "Invalid WhatsApp webhook signature." }, 401);
-    }
-
-    let payload: WhatsAppPayload;
-
-    try {
-      payload = JSON.parse(
-        new TextDecoder().decode(rawBody)
-      ) as WhatsAppPayload;
-    } catch {
-      return json({ error: "Invalid WhatsApp webhook JSON." }, 400);
-    }
-
-    // Acknowledge Meta immediately and process the event in the Worker lifetime.
-    ctx.waitUntil(
-      processWhatsAppPayload(payload, env).catch((error) => {
-        console.error("WhatsApp webhook processing error:", error);
-      })
-    );
-
-    return json({ received: true });
-  }
-
-  return new Response("Method not allowed.", {
-    status: 405,
-    headers: {
-      allow: "GET, POST",
-    },
-  });
-}
-
-/* -------------------------------------------------------
-   EXISTING CONVERSATION HISTORY ENDPOINT
-------------------------------------------------------- */
+/* =========================================================
+   CONVERSATION HISTORY
+========================================================= */
 
 async function handleHistory(
   request: Request,
@@ -1026,27 +948,28 @@ async function handleHistory(
   return json({ messages });
 }
 
+/* =========================================================
+   HEALTH CHECK
+========================================================= */
+
 async function handleHealth(): Promise<Response> {
   return json({
     ok: true,
     service: "ResolveIQ",
     version: "1.1.0",
     status: "running",
-    whatsappWebhook: "configured",
+    whatsappWebhook: "/webhooks/whatsapp",
   });
 }
 
-/* -------------------------------------------------------
+/* =========================================================
    MAIN CLOUDFLARE WORKER
-------------------------------------------------------- */
+========================================================= */
 
 export default {
-  async fetch(
-    request: Request,
-    env: WorkerEnv,
-    ctx: ExecutionContext
-  ): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const waEnv = env as Env & WhatsAppBindings;
 
     if (request.method === "OPTIONS") {
       return new Response(null, {
@@ -1059,9 +982,34 @@ export default {
       });
     }
 
-    // WhatsApp Cloud API webhook.
-    if (url.pathname === WHATSAPP_WEBHOOK_PATH) {
-      return handleWhatsAppWebhook(request, env, ctx);
+    // Meta webhook verification.
+    if (
+      url.pathname === "/webhooks/whatsapp" &&
+      request.method === "GET"
+    ) {
+      return handleWhatsAppVerification(request, waEnv);
+    }
+
+    // Incoming WhatsApp messages.
+    if (
+      url.pathname === "/webhooks/whatsapp" &&
+      request.method === "POST"
+    ) {
+      try {
+        return await handleWhatsAppWebhook(request, env);
+      } catch (error) {
+        console.error("WhatsApp webhook processing error:", error);
+
+        return json(
+          {
+            error:
+              error instanceof Error
+                ? error.message
+                : "Unable to process the WhatsApp webhook.",
+          },
+          500
+        );
+      }
     }
 
     if (
