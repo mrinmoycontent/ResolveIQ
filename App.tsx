@@ -1,5 +1,5 @@
-
 import { useEffect, useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent } from "react";
 import {
   Bot,
   Send,
@@ -11,6 +11,7 @@ import {
   Plus,
   PackageSearch,
   User,
+  Trash2,
 } from "lucide-react";
 
 type Result = {
@@ -52,6 +53,23 @@ const STORAGE_KEY = "resolveiq_active_conversation";
 
 function newConversationId(): string {
   return crypto.randomUUID();
+}
+
+// Remove Markdown decoration from displayed messages.
+// For example, **Delivered** becomes Delivered.
+function cleanDisplayText(value: string): string {
+  return value
+    .replace(/\*\*(.*?)\*\*/gs, "$1")
+    .replace(/__(.*?)__/gs, "$1")
+    .replace(/~~(.*?)~~/gs, "$1")
+    .trim();
+}
+
+function formatTime(): string {
+  return new Date().toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 const styles = `
@@ -176,7 +194,13 @@ const styles = `
   margin-top: 3px;
 }
 
-.chat-new-button {
+.chat-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-action-button {
   background: white;
   border: 1px solid #dce3ec;
   color: #526176;
@@ -189,8 +213,22 @@ const styles = `
   font-size: 12px;
 }
 
-.chat-new-button:hover {
+.chat-action-button:hover:not(:disabled) {
   background: #f5f7fa;
+}
+
+.chat-action-button:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.chat-action-button.clear {
+  color: #a34a4a;
+  border-color: #eadada;
+}
+
+.chat-action-button.clear:hover:not(:disabled) {
+  background: #fff5f5;
 }
 
 .chat-messages {
@@ -440,17 +478,11 @@ const styles = `
   .chat-messages { padding: 16px 10px; max-height: 58vh; }
   .chat-content { max-width: 86%; }
   .chat-card-head { padding: 12px; }
-  .chat-new-button { padding: 7px; }
+  .chat-head-actions { gap: 5px; }
+  .chat-action-button { padding: 7px; font-size: 11px; }
   .chat-composer { padding: 10px; }
 }
 `;
-
-function formatTime(): string {
-  return new Date().toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 export default function App() {
   const [conversationId, setConversationId] = useState<string>(() => {
@@ -473,16 +505,15 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Remember the active conversation ID across page refreshes.
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, conversationId);
     } catch {
-      // The current conversation still works if browser storage is unavailable.
+      // The active conversation still works without local storage.
     }
   }, [conversationId]);
 
-  // Restore the saved conversation from Cloudflare D1.
+  // Restore the current conversation from D1.
   useEffect(() => {
     let active = true;
 
@@ -539,7 +570,6 @@ export default function App() {
     };
   }, [conversationId]);
 
-  // Keep the latest message visible.
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({
       behavior: "smooth",
@@ -559,7 +589,7 @@ export default function App() {
       time: formatTime(),
     };
 
-    // Clear only the input. Do not reset the conversation ID or chat history.
+    // Clear the input only. Keep the same conversation ID and chat.
     setMessages((current) => [...current, userMessage]);
     setDraft("");
     setError("");
@@ -595,15 +625,12 @@ export default function App() {
       const assistantMessage: ChatMessage = {
         id: newConversationId(),
         role: "assistant",
-        content: result.response,
+        content: cleanDisplayText(result.response),
         time: formatTime(),
         result,
       };
 
-      setMessages((current) => [
-        ...current,
-        assistantMessage,
-      ]);
+      setMessages((current) => [...current, assistantMessage]);
     } catch (e) {
       const errorMessage =
         e instanceof Error
@@ -629,22 +656,27 @@ export default function App() {
     }
   }
 
-  function handleKeyDown(
-    e: React.KeyboardEvent<HTMLTextAreaElement>
-  ) {
+  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void sendMessage();
     }
   }
 
-  function startNewConversation() {
+  // Clear is optional. It starts a fresh conversation but does not
+  // erase the old D1 conversation record.
+  function clearConversation() {
     if (busy) return;
 
     setDraft("");
     setMessages([]);
     setError("");
     setConversationId(newConversationId());
+  }
+
+  function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    void sendMessage();
   }
 
   return (
@@ -695,15 +727,29 @@ export default function App() {
               </div>
             </div>
 
-            <button
-              className="chat-new-button"
-              onClick={startNewConversation}
-              disabled={busy}
-              type="button"
-            >
-              <Plus size={14} />
-              New conversation
-            </button>
+            <div className="chat-head-actions">
+              <button
+                className="chat-action-button clear"
+                onClick={clearConversation}
+                disabled={busy || loadingHistory || messages.length === 0}
+                type="button"
+                title="Clear current conversation"
+              >
+                <Trash2 size={14} />
+                Clear
+              </button>
+
+              <button
+                className="chat-action-button"
+                onClick={clearConversation}
+                disabled={busy || loadingHistory}
+                type="button"
+                title="Start a new conversation"
+              >
+                <Plus size={14} />
+                New chat
+              </button>
+            </div>
           </div>
 
           <div className="chat-messages">
@@ -739,15 +785,12 @@ export default function App() {
 
                   <div className="chat-content">
                     <div className="chat-bubble">
-                      {message.content}
+                      {cleanDisplayText(message.content)}
                     </div>
 
-                    <div className="chat-time">
-                      {message.time ||
-                        (message.role === "assistant"
-                          ? "ResolveIQ"
-                          : "Customer")}
-                    </div>
+                    {message.time && (
+                      <div className="chat-time">{message.time}</div>
+                    )}
 
                     {message.failed && (
                       <div className="chat-meta">
@@ -852,13 +895,7 @@ export default function App() {
             </div>
           )}
 
-          <form
-            className="chat-composer"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void sendMessage();
-            }}
-          >
+          <form className="chat-composer" onSubmit={handleSubmit}>
             <textarea
               ref={textareaRef}
               className="chat-input"
@@ -911,8 +948,7 @@ export default function App() {
             size={12}
             style={{ display: "inline", marginRight: 4 }}
           />
-          Responses are drafts; messages sent through the dashboard
-          are not sent to WhatsApp.
+          Dashboard messages are not sent to WhatsApp.
           <CheckCircle2
             size={12}
             style={{
