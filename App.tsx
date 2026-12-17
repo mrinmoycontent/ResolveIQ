@@ -82,15 +82,15 @@ const styles = `
   color: #202938;
 }
 
-.demo-banner {
+.demo-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
   display: flex;
-  align-items: flex-start;
-  gap: 11px;
-  padding: 14px 16px;
-  margin: 0 0 20px;
-  background: #fff8e8;
-  border: 1px solid #f0dfb8;
-  border-radius: 12px;
-  color: #765318;
-  font-size: 12px;
-  line-height: 1.6;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.62);
+}
+
+.demo-modal {
